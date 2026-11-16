@@ -7,43 +7,44 @@ const FINISHES = {
   oak: {
     label: 'White Oak',
     price: 890,
-    // Midtone of a light, slightly cool white oak — grain comes from the source map.
+    // Use the model's own warm-oak albedo; no remapping.
+    useSourceAlbedo: true,
     mid: [198, 176, 138],
-    contrast: 1.05,
-    gain: 1.12,
-    roughness: 0.52,
-    clearcoat: 0.22,
-    clearcoatRoughness: 0.38,
+    contrast: 1.0,
+    gain: 1.0,
+    roughness: 0.5,
+    clearcoat: 0.1,
+    clearcoatRoughness: 0.45,
   },
   walnut: {
     label: 'Walnut',
     price: 1140,
-    mid: [86, 54, 36],
+    mid: [92, 56, 34],
     contrast: 1.08,
     gain: 1.05,
-    roughness: 0.44,
-    clearcoat: 0.28,
-    clearcoatRoughness: 0.3,
+    roughness: 0.48,
+    clearcoat: 0.12,
+    clearcoatRoughness: 0.4,
   },
   smoked: {
     label: 'Smoked Oak',
     price: 1040,
-    mid: [110, 99, 88],
-    contrast: 1.1,
-    gain: 1.0,
+    mid: [108, 97, 84],
+    contrast: 1.08,
+    gain: 1.02,
     roughness: 0.5,
-    clearcoat: 0.2,
-    clearcoatRoughness: 0.36,
+    clearcoat: 0.1,
+    clearcoatRoughness: 0.45,
   },
   ebonized: {
     label: 'Ebonized Oak',
     price: 1240,
-    mid: [36, 32, 29],
-    contrast: 1.22,
-    gain: 1.0,
-    roughness: 0.34,
-    clearcoat: 0.42,
-    clearcoatRoughness: 0.22,
+    mid: [44, 40, 36],
+    contrast: 1.18,
+    gain: 1.02,
+    roughness: 0.42,
+    clearcoat: 0.14,
+    clearcoatRoughness: 0.42,
   },
 };
 
@@ -64,7 +65,7 @@ renderer.setPixelRatio(Math.min(2, window.devicePixelRatio || 1));
 renderer.setClearColor(0xf3efe8, 1);
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.toneMapping = THREE.AgXToneMapping;
-renderer.toneMappingExposure = 1.12;
+renderer.toneMappingExposure = 1.0;
 renderer.setSize(canvas.clientWidth, canvas.clientHeight, false);
 
 const scene = new THREE.Scene();
@@ -84,6 +85,8 @@ controls.touchRotateSpeed = 0.7;
 let dirty = true;
 let pointerDown = false;
 let visible = true;
+let userMoved = false;
+let frameCamera = () => {};
 
 function requestRender() {
   dirty = true;
@@ -136,7 +139,9 @@ function recolorWood(image, finish) {
     const g = srgbToLinear(px[i + 1]);
     const b = srgbToLinear(px[i + 2]);
     const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-    const variation = (lum / avg) ** contrast;
+    // Compress source contrast so baked-in shelf patches do not crush to stains.
+    const raw = (lum / avg) ** contrast;
+    const variation = 1 + (raw - 1) * 0.68;
     px[i] = linearToSrgb(mid[0] * variation * gain);
     px[i + 1] = linearToSrgb(mid[1] * variation * gain);
     px[i + 2] = linearToSrgb(mid[2] * variation * gain);
@@ -179,20 +184,17 @@ function makeContactShadow(width) {
 
 function applyFinish(material, maps, key) {
   const finish = FINISHES[key];
-  if (material.map && material.map !== maps.oak) {
+  const nextMap = finish.useSourceAlbedo ? maps.oak : recolorWood(maps.source, finish);
+  if (material.map && material.map !== maps.oak && material.map !== nextMap) {
     material.map.dispose();
   }
-  const map = key === 'oak' ? maps.oak : recolorWood(maps.source, finish);
-  if (key === 'oak' && !maps.oak.image) {
-    // source already is the oak albedo from the glTF
-  }
-  material.map = map;
+  material.map = nextMap;
   material.color.set(0xffffff);
   material.roughness = finish.roughness;
   material.metalness = 0;
   material.clearcoat = finish.clearcoat;
   material.clearcoatRoughness = finish.clearcoatRoughness;
-  material.envMapIntensity = 0.95;
+  material.envMapIntensity = 0.8;
   material.needsUpdate = true;
   setPriceLine(finish);
   requestRender();
@@ -277,26 +279,37 @@ async function init() {
   }
 
   const sourceImage = tableMat.map.image;
-  const oakMap = recolorWood(sourceImage, FINISHES.oak);
-  // Keep the original map around as the grain source; display the remapped oak so
-  // all four finishes share the same treatment.
+  const oakMap = tableMat.map;
+  if (oakMap) oakMap.anisotropy = renderer.capabilities.getMaxAnisotropy();
   const maps = { source: sourceImage, oak: oakMap };
 
   scene.add(model);
-  const shadowWidth = Math.max(size.x, size.z) * 1.85;
+  const shadowWidth = Math.max(size.x, size.z) * 2.1;
   scene.add(makeContactShadow(shadowWidth));
 
   const height = size.y;
   const span = Math.max(size.x, size.y, size.z);
-  controls.target.set(0, height * 0.46, 0);
-  camera.position.set(span * 1.28, height * 1.05, span * 1.55);
-  controls.minDistance = span * 0.95;
-  controls.maxDistance = span * 3.1;
   camera.near = span * 0.05;
-  camera.far = span * 20;
-  camera.updateProjectionMatrix();
-  controls.update();
+  camera.far = span * 30;
 
+  frameCamera = function frameCamera() {
+    const radius = Math.sqrt(size.x * size.x + size.y * size.y + size.z * size.z) * 0.5;
+    const fov = (camera.fov * Math.PI) / 180;
+    const fitH = radius / Math.tan(fov / 2);
+    const fitW = fitH / Math.max(0.35, camera.aspect);
+    const dist = Math.max(fitH, fitW) * 1.28;
+    const target = new THREE.Vector3(0, height * 0.5, 0);
+    const dir = new THREE.Vector3(1.05, 0.58, 1.28).normalize();
+    controls.target.copy(target);
+    camera.position.copy(target).add(dir.multiplyScalar(dist));
+    controls.minDistance = dist * 0.7;
+    controls.maxDistance = dist * 2.2;
+    camera.updateProjectionMatrix();
+    controls.update();
+    requestRender();
+  }
+
+  frameCamera();
   applyFinish(tableMat, maps, form.elements.finish.value);
 
   form.addEventListener('change', () => {
@@ -315,6 +328,7 @@ addBtn.addEventListener('click', () => {
 
 controls.addEventListener('start', () => {
   pointerDown = true;
+  userMoved = true;
   requestRender();
 });
 controls.addEventListener('end', () => {
@@ -323,8 +337,13 @@ controls.addEventListener('end', () => {
 });
 controls.addEventListener('change', requestRender);
 
-window.addEventListener('resize', resize);
-window.addEventListener('orientationchange', resize);
+function onResize() {
+  resize();
+  if (!userMoved) frameCamera();
+}
+
+window.addEventListener('resize', onResize);
+window.addEventListener('orientationchange', onResize);
 
 document.addEventListener('visibilitychange', () => {
   visible = document.visibilityState === 'visible';
