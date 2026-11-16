@@ -1,0 +1,10 @@
+{
+  "name": "product-viewer-demo",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Static three.js product viewer demo for a fictional furniture shop.",
+  "type": "module",
+  "dependencies": {
+    "three": "0.187.0"
+  }
+}
